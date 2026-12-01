@@ -1814,6 +1814,43 @@ def main() -> int:
         api.request("PUT", "/api/settings", settings_now)
         api.request("DELETE", "/api/channels/ac3")
 
+        # ---- progress lines on stderr -----------------------------------------
+        # ffmpeg ends its progress updates with a carriage return, not a newline.
+        # A line-based stderr reader saw them as one endless line, gave up, and
+        # stopped draining stderr; the source then blocked on its next progress
+        # write and the stream died about half an hour in. Writing ~400 KB of
+        # such updates up front - past every buffer between the source and us -
+        # reproduces that in a second: a reader that stops draining never lets
+        # the video start.
+        print("\nProgress lines on stderr (carriage-return updates)")
+        spam = (
+            "i=0; while [ $i -lt 5000 ]; do "
+            "printf 'frame=%6d fps= 25 q=-1.0 size=  1024KiB time=00:00:01.00 "
+            "bitrate=4000.0kbits/s speed=1.01x    \\r' $i >&2; i=$((i+1)); done"
+        )
+        api.request("POST", "/api/channels", {
+            "id": "progress", "name": "Progress",
+            "sources": [{"id": "s1", "command": f"{spam}; exec {TEST_SOURCE}",
+                         "use_shell": True}],
+        })
+        data = read_stream(f"{base}/stream/progress", 188 * 2000, timeout=45)
+        check("a source flooding stderr with progress updates still streams",
+              len(data) >= 188 * 2000 and is_mpegts(data), f"{len(data)} bytes")
+        status, sessions = api.request("GET", "/api/sessions")
+        prog = next((s for s in sessions if s["channel_id"] == "progress"), None)
+        check("progress updates are read for the speed figure",
+              prog is not None and abs(prog.get("speed", 0) - 1.01) < 1e-6,
+              f"speed={prog and prog.get('speed')}")
+        status, plog = api.request("GET", "/api/sessions/progress/log")
+        # Only what the source wrote ([src]); the "--- source ..." line echoes
+        # the command above, which itself contains the text being printed.
+        lines = [line for line in (plog.get("lines", []) if isinstance(plog, dict) else [])
+                 if "[src]" in line]
+        check("progress updates are kept out of the session log",
+              not any("speed=" in line for line in lines),
+              f"{sum('speed=' in line for line in lines)} progress lines logged")
+        api.request("DELETE", "/api/channels/progress")
+
         # ---- rotating source (streams, ends cleanly, must reopen politely) ----
         # Reproduces a live HLS source whose token or playlist window rotates:
         # it streams fine, exits 0, and must be reopened after a settle pause

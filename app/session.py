@@ -76,6 +76,17 @@ PREBUFFER_GOP_SLACK = 4
 # ffmpeg reports progress as "... bitrate=N speed=1.23x".
 _SPEED_RE = re.compile(r"speed=\s*([0-9]+\.?[0-9]*)x")
 
+# ffmpeg rewrites its progress line in place, ending each update with a
+# carriage return rather than a newline. stderr is therefore split on both:
+# a reader waiting for newlines sees one endless "line", and once it gives up
+# nothing drains stderr, so the source blocks on its next progress write and
+# stops delivering video - about half an hour in, at ffmpeg's default rate.
+_STDERR_SPLIT = re.compile(rb"\r\n|\r|\n")
+STDERR_CHUNK = 4096
+# Text with no line ending at all is logged in pieces of this size rather than
+# held without limit.
+STDERR_LINE_LIMIT = 16 * 1024
+
 # MPEG-TS timestamps are 33-bit values ticking at 90 kHz, and wrap.
 TS_CLOCK = 1 << 33
 TS_HZ = 90000
@@ -1413,23 +1424,67 @@ class Broadcaster:
         self, proc: asyncio.subprocess.Process, tag: str, tail: deque[str]
     ) -> None:
         async def drain() -> None:
+            # Whatever happens to the parsing, stderr must keep being read to
+            # the end: a pipe nobody reads fills up and blocks the process
+            # writing to it, which for a source means the video stops too.
             assert proc.stderr is not None
-            try:
-                while True:
-                    line = await proc.stderr.readline()
-                    if not line:
-                        break
-                    text = line.decode("utf-8", "replace").rstrip()
-                    if text:
-                        tail.append(text)
-                        self._log(f"[{tag}] {text}")
-                        self._note(text)
-            except asyncio.CancelledError:
-                raise
-            except Exception:  # noqa: BLE001
-                log.debug("stderr reader for %s ended", self.key, exc_info=True)
+            pending = b""
+            parsing = True
+            while True:
+                try:
+                    chunk = await proc.stderr.read(STDERR_CHUNK)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:  # noqa: BLE001 - the pipe itself is gone
+                    log.warning("stderr of %s could not be read", self.key, exc_info=True)
+                    return
+                if not chunk:
+                    break
+                if not parsing:
+                    continue
+                try:
+                    pending = self._stderr_lines(pending + chunk, tag, tail, final=False)
+                except Exception:  # noqa: BLE001 - keep draining regardless
+                    parsing = False
+                    pending = b""
+                    log.warning(
+                        "could not parse stderr of %s; still draining it", self.key,
+                        exc_info=True,
+                    )
+            if parsing and pending:
+                with contextlib.suppress(Exception):
+                    self._stderr_lines(pending, tag, tail, final=True)
 
         self._helper_tasks.append(asyncio.create_task(drain()))
+
+    def _stderr_lines(self, data: bytes, tag: str, tail: deque[str], final: bool) -> bytes:
+        """Handle every complete line in ``data`` and return what is left over."""
+        pos = 0
+        for match in _STDERR_SPLIT.finditer(data):
+            if match.group() == b"\r" and match.end() == len(data) and not final:
+                # Possibly the first half of a CRLF split across reads; decide
+                # once the next byte is here.
+                break
+            self._stderr_line(data[pos:match.start()], tag, tail, match.group() == b"\r")
+            pos = match.end()
+        rest = data[pos:]
+        if rest and (final or len(rest) > STDERR_LINE_LIMIT):
+            self._stderr_line(rest[:STDERR_LINE_LIMIT], tag, tail, False)
+            return b""
+        return rest
+
+    def _stderr_line(self, raw: bytes, tag: str, tail: deque[str], progress: bool) -> None:
+        text = raw.decode("utf-8", "replace").rstrip()
+        if not text:
+            return
+        if progress:
+            # A progress update, several a second. Read for the speed figure,
+            # but kept out of the log, where it would bury everything else.
+            self._note(text)
+            return
+        tail.append(text)
+        self._log(f"[{tag}] {text}")
+        self._note(text)
 
     def _note(self, text: str) -> None:
         """Count what the source tool reports, and note how fast it is running.
