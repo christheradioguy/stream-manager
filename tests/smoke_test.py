@@ -7,7 +7,10 @@ MPEG-TS passthrough, transcoding on request, session fan-out, and teardown.
 
     python tests/smoke_test.py
 
-Requires ffmpeg/ffprobe on PATH.
+Requires ffmpeg/ffprobe on PATH. The unit-level checks alone, which need
+neither, run with:
+
+    python tests/smoke_test.py --unit
 """
 
 from __future__ import annotations
@@ -636,12 +639,12 @@ AC_VPID, AC_APID, AC_PMT = 0x100, 0x101, 0x1000
 
 
 def _ac_packet(pid: int, payload: bytes = b"", pusi: bool = False,
-               pcr: int | None = None) -> bytes:
+               pcr: int | None = None, rap: bool = False) -> bytes:
     cc = _AC_CC.get(pid, 0)
     _AC_CC[pid] = (cc + 1) & 0x0F
     field = b""
     if pcr is not None:
-        field = bytes([7, 0x10, (pcr >> 25) & 0xFF, (pcr >> 17) & 0xFF,
+        field = bytes([7, 0x50 if rap else 0x10, (pcr >> 25) & 0xFF, (pcr >> 17) & 0xFF,
                        (pcr >> 9) & 0xFF, (pcr >> 1) & 0xFF,
                        ((pcr << 7) & 0x80) | 0x7E, 0x00])
     head = bytes([0x47, (0x40 if pusi else 0) | (pid >> 8), pid & 0xFF,
@@ -857,7 +860,196 @@ def check_audio_clock() -> None:
           moved < 1.0, f"largest stamp moved {moved*1000:.0f} ms")
 
 
+# ---------------------------------------------------------------------------
+# Failing over to a source that muxes the channel differently
+# ---------------------------------------------------------------------------
+
+def _fo_stream(frames: int, vpid: int, apids: list[tuple[int, int, bytes]], pmt: int,
+               first_key: int = 0, gop: int = 10) -> bytes:
+    """A stream on whatever PIDs are asked for; keyframes every ``gop`` frames.
+
+    ``apids`` are the non-video streams, as (stream_type, pid, es_info).
+    """
+    pat_body = bytes([0, 1, 0xC1, 0, 0, 0, 1, 0xE0 | (pmt >> 8), pmt & 0xFF])
+    entries = [(0x1B, vpid, b"")] + apids
+    pmt_body = bytes([0, 1, 0xC1, 0, 0, 0xE0 | (vpid >> 8), vpid & 0xFF, 0xF0, 0])
+    for stype, pid, info in entries:
+        pmt_body += bytes([stype, 0xE0 | (pid >> 8), pid & 0xFF, 0xF0, len(info)]) + info
+    out = bytearray()
+    per_frame = 90000 // 30
+    for i in range(frames):
+        clock = i * per_frame
+        out += _ac_packet(0, _ac_section(0x00, pat_body), pusi=True)
+        out += _ac_packet(pmt, _ac_section(0x02, pmt_body), pusi=True)
+        key = i >= first_key and (i - first_key) % gop == 0
+        out += _ac_packet(vpid, bytes([0, 0, 1, 0xE0, 0, 0, 0x80, 0x80, 5])
+                          + _ac_stamp(clock + 63000) + b"v" * 120, pusi=True, pcr=clock,
+                          rap=key)
+        for _ in range(5):
+            out += _ac_packet(vpid, b"v" * 184)
+        for _, pid, _ in apids:
+            out += _ac_packet(pid, bytes([0, 0, 1, 0xBD, 0, 0, 0x80, 0x80, 5])
+                              + _ac_stamp(clock + 60000) + b"a" * 120, pusi=True)
+    return bytes(out)
+
+
+def _fo_packets(data: bytes):
+    for offset in range(0, len(data) - TS_PACKET + 1, TS_PACKET):
+        yield offset, ((data[offset + 1] & 0x1F) << 8) | data[offset + 2]
+
+
+def _fo_section(data: bytes, offset: int) -> bytes:
+    """The PSI section in a packet, CRC included."""
+    at = offset + 4 + (1 + data[offset + 4] if data[offset + 3] & 0x20 else 0)
+    at += 1 + data[at]
+    length = ((data[at + 1] & 0x0F) << 8) | data[at + 2]
+    return data[at:at + 3 + length]
+
+
+def _fo_pmt(section: bytes) -> tuple[int, int, list[tuple[int, int]]]:
+    """(version, pcr_pid, [(stream_type, pid)]) from a PMT section."""
+    info = ((section[10] & 0x0F) << 8) | section[11]
+    streams, i = [], 12 + info
+    while i + 5 <= len(section) - 4:
+        streams.append((section[i], ((section[i + 1] & 0x1F) << 8) | section[i + 2]))
+        i += 5 + (((section[i + 3] & 0x0F) << 8) | section[i + 4])
+    return ((section[5] >> 1) & 0x1F, ((section[8] & 0x1F) << 8) | section[9], streams)
+
+
+def check_failover_remap() -> None:
+    """A backup source muxed on different PIDs, spliced onto a stream in progress.
+
+    ExoPlayer - and TiviMate on top of it - reads the program tables once and
+    then only listens on the PIDs it learned. A backup that announces its own
+    layout freezes the picture: the original PIDs go quiet, and the backup's
+    video goes by on one the player never looks at. Viewers have to be kept on
+    the original PIDs, and handed the new run from a keyframe.
+    """
+    print("\nFailover onto a differently muxed source")
+    sys.path.insert(0, str(ROOT))
+    from app.models import Channel, Settings
+    from app.session import Broadcaster, TSPidRemap, TSSpliceGate, _crc32_mpeg
+    from app.tsstats import TSAnalyser
+
+    ac3 = bytes([0x6A, 1, 0])                    # DVB AC-3 descriptor
+    teletext = bytes([0x56, 5]) + b"eng\x09\x00"
+    _AC_CC.clear()
+    primary = _fo_stream(60, 0x100, [(0x0F, 0x101, b"")], 0x1000)
+    # streamlink vs ffmpeg: everything moved, audio as DVB AC-3, plus teletext
+    # the client was never told about. Joined mid-GOP, as a failover is.
+    backup = _fo_stream(60, 0x200, [(0x06, 0x201, ac3), (0x06, 0x202, teletext)], 0x1001,
+                        first_key=4)
+
+    class Fed(Broadcaster):
+        def start(self) -> None:
+            pass                         # fed by hand below, not by a source
+
+    channel = Channel(id="t", name="t", sources=[{"id": "s", "command": "true"}])
+    b = Fed("t", channel, Settings(), on_idle=lambda _: None)
+    sub = b.subscribe("viewer")
+    step = 64 * TS_PACKET
+
+    async def feed(data: bytes) -> None:
+        for i in range(0, len(data), step):
+            await b.publish(data[i:i + step])
+
+    async def run() -> None:
+        b._new_run()
+        await feed(primary)
+        b._new_run()
+        await feed(backup)
+
+    asyncio.run(run())
+    out = bytearray()
+    while not sub.queue.empty():
+        item = sub.queue.get_nowait()
+        if item:
+            out += item
+    out = bytes(out)
+    first = out[:len(primary)]
+    second = out[len(primary):]
+
+    check("the first source passes through untouched",
+          first == primary, f"{sum(1 for a, c in zip(first, primary) if a != c)} bytes differ"
+          if len(first) == len(primary) else f"{len(first)} vs {len(primary)} bytes")
+    pids = {pid for _, pid in _fo_packets(second)}
+    check("after failover only the original PIDs are used",
+          pids <= {0, 0x1000, 0x100, 0x101}, f"saw {sorted(hex(p) for p in pids)}")
+    check("the backup's video and audio arrive on the original PIDs",
+          {0x100, 0x101} <= pids, f"saw {sorted(hex(p) for p in pids)}")
+
+    pmts = [_fo_section(second, o) for o, pid in _fo_packets(second) if pid == 0x1000]
+    pats = [_fo_section(second, o) for o, pid in _fo_packets(second) if pid == 0]
+    orig_pmt = next(_fo_section(primary, o) for o, pid in _fo_packets(primary) if pid == 0x1000)
+    orig_pat = next(_fo_section(primary, o) for o, pid in _fo_packets(primary) if pid == 0)
+    version, pcr, streams = _fo_pmt(pmts[0]) if pmts else (None, None, [])
+    check("the rewritten PMT lists the backup's streams on the original PIDs",
+          streams == [(0x1B, 0x100), (0x06, 0x101)] and pcr == 0x100,
+          f"{[(hex(t), hex(p)) for t, p in streams]}, PCR {pcr and hex(pcr)}")
+    check("the rewritten PMT has a new version",
+          version is not None and version != _fo_pmt(orig_pmt)[0], f"version {version}")
+    check("the rewritten PMT's CRC is valid",
+          bool(pmts) and all(_crc32_mpeg(s) == 0 for s in pmts))
+    check("the original PAT is re-sent", bool(pats) and all(p == orig_pat for p in pats))
+
+    analyser = TSAnalyser()
+    analyser.feed(out)
+    check("the splice has no continuity errors",
+          analyser.counters.continuity_errors == 0,
+          f"{analyser.counters.continuity_errors} errors")
+
+    # The gate: existing viewers get the backup from the PAT before its first
+    # keyframe, not from the predicted frames ahead of it.
+    order = [pid for _, pid in _fo_packets(second)]
+    first_video = next((o for o, pid in _fo_packets(second)
+                        if pid == 0x100 and second[o + 1] & 0x40), None)
+    check("existing viewers rejoin at the PAT before a keyframe",
+          bool(order) and order[0] == 0 and first_video is not None
+          and bool(second[first_video + 3] & 0x20) and bool(second[first_video + 5] & 0x40),
+          f"starts on PID {order[0]:#x}" if order else "nothing after the switch")
+    frames = sum(1 for o, pid in _fo_packets(second) if pid == 0x100 and second[o + 1] & 0x40)
+    check("only the frames ahead of the keyframe are held back",
+          frames == 60 - 4, f"{frames} frames delivered")
+
+    # The same layout again - every reconnect to the same source - is left alone.
+    _AC_CC.clear()
+    remap = TSPidRemap()
+    remap.restart()
+    run_a = _fo_stream(10, 0x100, [(0x0F, 0x101, b"")], 0x1000)
+    run_b = _fo_stream(10, 0x100, [(0x0F, 0x101, b"")], 0x1000)
+    remap.process(run_a)
+    remap.restart()
+    check("a run with an identical layout passes through unchanged",
+          remap.process(run_b) == run_b and remap.notice is None)
+
+    # A source that stops marking keyframes cannot freeze viewers for good.
+    gate = TSSpliceGate()
+    gate.restart(armed=True)
+    _AC_CC.clear()
+    unmarked = _fo_stream(10, 0x100, [(0x0F, 0x101, b"")], 0x1000, first_key=1000)
+    held = gate.process(unmarked, now=100.0)
+    later = gate.process(unmarked, now=100.0 + 8.5)
+    check("the gate gives up after its timeout and sends what arrives",
+          held == b"" and later == unmarked and not gate.holding)
+    gate.restart(armed=False)
+    check("an unarmed gate holds nothing back", gate.process(unmarked, now=0.0) == unmarked)
+
+
+def unit_checks() -> int:
+    """The checks that need neither ffmpeg nor a running server."""
+    run_analyser_checks()
+    check_log_classifier()
+    check_audio_clock()
+    check_failover_remap()
+    print(f"\n{len(PASSED)} passed, {len(FAILED)} failed")
+    if FAILED:
+        print("Failed: " + ", ".join(FAILED))
+    return 1 if FAILED else 0
+
+
 def main() -> int:
+    if "--unit" in sys.argv[1:]:
+        return unit_checks()
     for tool in ("ffmpeg", "ffprobe"):
         if not shutil.which(tool):
             print(f"{tool} is required for this test")
@@ -866,6 +1058,7 @@ def main() -> int:
     check_content_gaps()
     check_log_classifier()
     check_audio_clock()
+    check_failover_remap()
     run_background_restart_checks()
     run_recorder_checks()
 
