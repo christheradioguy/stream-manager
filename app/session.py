@@ -76,6 +76,17 @@ PREBUFFER_GOP_SLACK = 4
 # ffmpeg reports progress as "... bitrate=N speed=1.23x".
 _SPEED_RE = re.compile(r"speed=\s*([0-9]+\.?[0-9]*)x")
 
+# ffmpeg rewrites its progress line in place, ending each update with a
+# carriage return rather than a newline. stderr is therefore split on both:
+# a reader waiting for newlines sees one endless "line", and once it gives up
+# nothing drains stderr, so the source blocks on its next progress write and
+# stops delivering video - about half an hour in, at ffmpeg's default rate.
+_STDERR_SPLIT = re.compile(rb"\r\n|\r|\n")
+STDERR_CHUNK = 4096
+# Text with no line ending at all is logged in pieces of this size rather than
+# held without limit.
+STDERR_LINE_LIMIT = 16 * 1024
+
 # MPEG-TS timestamps are 33-bit values ticking at 90 kHz, and wrap.
 TS_CLOCK = 1 << 33
 TS_HZ = 90000
@@ -664,6 +675,428 @@ class TSStartPoints:
             self._video_pids = frozenset(pids)
 
 
+# How long a new run may be held back waiting for a keyframe before it is sent
+# anyway. A source that does not mark its keyframes would otherwise freeze every
+# viewer for as long as it ran.
+SPLICE_GATE_SECONDS = 8.0
+
+# How much of a new run is held while its program tables are learned. Muxers
+# write them first, so this is only ever reached by a stream whose tables cannot
+# be read - which is then passed through as it is.
+REMAP_HOLD_PACKETS = 4096
+
+# PIDs below this are reserved for the transport's own tables (PAT, CAT, NIT,
+# SDT, EIT...) and belong to no program; they are passed through as they are.
+RESERVED_PIDS = 0x20
+
+# Descriptors that mark a stream_type 0x06 (private PES) stream as audio. DVB
+# carries AC-3, E-AC-3, DTS and AAC this way rather than with their own types.
+_AUDIO_DESCRIPTORS = frozenset({0x6A, 0x7A, 0x7B, 0x7C})
+_AUDIO_REGISTRATIONS = frozenset({b"AC-3", b"EAC3", b"DTS1", b"DTS2", b"DTS3", b"Opus"})
+_SUBTITLE_DESCRIPTORS = frozenset({0x56, 0x59})
+
+
+def _crc32_mpeg(data: bytes) -> int:
+    crc = 0xFFFFFFFF
+    for byte in data:
+        crc ^= byte << 24
+        for _ in range(8):
+            crc = ((crc << 1) ^ 0x04C11DB7) if crc & 0x80000000 else crc << 1
+            crc &= 0xFFFFFFFF
+    return crc
+
+
+def _stream_kind(stream_type: int, es_info: bytes) -> str:
+    """What a PMT entry carries, as far as a player is concerned."""
+    if stream_type in VIDEO_STREAM_TYPES:
+        return "video"
+    if stream_type in AUDIO_STREAM_TYPES:
+        return "audio"
+    if stream_type == 0x06:
+        i = 0
+        while i + 2 <= len(es_info):
+            tag, length = es_info[i], es_info[i + 1]
+            if tag in _AUDIO_DESCRIPTORS:
+                return "audio"
+            if tag == 0x05 and es_info[i + 2:i + 6] in _AUDIO_REGISTRATIONS:
+                return "audio"
+            if tag in _SUBTITLE_DESCRIPTORS:
+                return "subtitle"
+            i += 2 + length
+    return "data"
+
+
+class _Layout:
+    """One run's program, as its PAT and PMT describe it."""
+
+    __slots__ = ("pat", "program", "pmt_pid", "pmt_section", "version",
+                 "pcr_pid", "program_info", "streams")
+
+    def __init__(self) -> None:
+        self.pat = b""                     # the whole PAT section, CRC included
+        self.program = 0
+        self.pmt_pid = -1
+        self.pmt_section = b""             # the raw PMT, to spot it changing
+        self.version = 0
+        self.pcr_pid = NULL_PID
+        self.program_info = b""
+        self.streams: list[tuple[int, int, bytes]] = []   # (type, pid, es_info)
+
+    def signature(self) -> tuple:
+        return (self.program, self.pmt_pid, self.pcr_pid,
+                tuple((stype, pid) for stype, pid, _ in self.streams))
+
+
+class TSPidRemap:
+    """Keeps every run of a channel on the PIDs its viewers were first told about.
+
+    Different sources mux the same channel differently: streamlink and an
+    ``ffmpeg -c copy`` of the same feed put video, audio and the PMT on
+    different PIDs. A failover splices the new run straight onto the old one,
+    and its program tables announce the new layout - but players do not all
+    listen. ExoPlayer, and TiviMate on top of it, reads the PAT and PMT once
+    and from then on only demuxes the PIDs it learned. After the switch those
+    PIDs go quiet, the picture freezes on the last frame, and the backup's
+    video flows past on a PID the player never looks at.
+
+    So the first run's layout is recorded, and a later run that differs is
+    rewritten onto it: each stream moves onto the old PID of the same stream
+    type, or failing that the same kind (video, audio, subtitles), the original
+    PAT is sent in place of the new one, and the PMT is rewritten onto the
+    original PMT PID with a new version number. Streams with no counterpart are
+    dropped - the player has nowhere to put them anyway. A run whose layout
+    matches, which is every reconnect to the same source, is not touched.
+    """
+
+    def __init__(self) -> None:
+        self._original: Optional[_Layout] = None   # what clients were told
+        self._run: Optional[_Layout] = None        # this run, once known
+        self._run_pmt_pid: Optional[int] = None
+        self._map: Optional[dict[int, int]] = None # None = undecided, {} = identity
+        self._identity = True
+        self._held = bytearray()
+        self._first_run = True
+        self._rewritten = False                    # clients have seen our own PMT
+        self._out_version = 0
+        self._out_pmt = b""                        # last PMT section emitted
+        self._cc: dict[int, int] = {}              # counters for tables we write
+        self.notice: Optional[str] = None
+
+    def restart(self) -> None:
+        """A new run is starting: learn its layout before letting it through."""
+        if self._original is None:
+            # The first run never got as far as describing itself, so there is
+            # nothing to hold the next one to; it becomes the reference instead.
+            self._first_run = True
+        else:
+            self._first_run = False
+        self._run = None
+        self._run_pmt_pid = None
+        self._map = None
+        self._identity = True
+        self._held.clear()
+        self._cc.clear()
+
+    def process(self, chunk: bytes) -> bytes:
+        if self._first_run:
+            if self._original is None:
+                self._learn_original(chunk)
+            return chunk
+        if self._map is None:
+            self._held += chunk
+            self._learn_run(self._held)
+            if self._map is None:
+                if len(self._held) // TS_PACKET < REMAP_HOLD_PACKETS:
+                    return b""
+                self.notice = "could not read the new source's program tables; passing it through as is"
+                self._map = {}
+                self._identity = True
+            chunk = bytes(self._held)
+            self._held.clear()
+        if self._identity:
+            return chunk
+        try:
+            return self._rewrite(chunk)
+        except ValueError:
+            # A program too large to restate in one packet. Rare enough that
+            # passing it through as the old code did beats anything cleverer.
+            self.notice = "new source's program table is too large to rewrite; passing it through as is"
+            self._map = {}
+            self._identity = True
+            return chunk
+
+    # -- learning ----------------------------------------------------------
+
+    def _learn_original(self, data: bytes) -> None:
+        layout = self._run or _Layout()
+        self._run = layout
+        for offset in self._unit_starts(data):
+            pid = ts_pid(data, offset)
+            if pid == 0:
+                self._read_pat(data, offset, layout)
+            elif pid == layout.pmt_pid and self._read_pmt(data, offset, layout):
+                self._original = layout
+                self._run = None
+                return
+
+    def _learn_run(self, data: bytearray) -> None:
+        layout = self._run or _Layout()
+        self._run = layout
+        for offset in self._unit_starts(data):
+            pid = ts_pid(data, offset)
+            if pid == 0:
+                self._read_pat(data, offset, layout)
+            elif pid == layout.pmt_pid and self._read_pmt(data, offset, layout):
+                self._decide(layout)
+                return
+
+    @staticmethod
+    def _unit_starts(data: bytes | bytearray):
+        for offset in range(0, len(data) - TS_PACKET + 1, TS_PACKET):
+            if data[offset] == TS_SYNC and data[offset + 1] & 0x40:
+                yield offset
+
+    @staticmethod
+    def _read_pat(data: bytes | bytearray, offset: int, layout: _Layout) -> None:
+        start, end = TSStartPoints._section(data, offset, 0x00)
+        if not end:
+            return
+        i = start + 8
+        while i + 4 <= end:
+            program = (data[i] << 8) | data[i + 1]
+            if program:
+                layout.program = program
+                layout.pmt_pid = ((data[i + 2] & 0x1F) << 8) | data[i + 3]
+                layout.pat = bytes(data[start:end + 4])
+                return
+            i += 4
+
+    @staticmethod
+    def _read_pmt(data: bytes | bytearray, offset: int, layout: _Layout) -> bool:
+        start, end = TSStartPoints._section(data, offset, 0x02)
+        if not end or start + 12 > end:
+            return False
+        length = ((data[start + 1] & 0x0F) << 8) | data[start + 2]
+        if start + 3 + length > offset + TS_PACKET:
+            return False                   # spills into a second packet
+        info_len = ((data[start + 10] & 0x0F) << 8) | data[start + 11]
+        streams = []
+        i = start + 12 + info_len
+        while i + 5 <= end:
+            es_len = ((data[i + 3] & 0x0F) << 8) | data[i + 4]
+            streams.append((data[i], ((data[i + 1] & 0x1F) << 8) | data[i + 2],
+                            bytes(data[i + 5:i + 5 + es_len])))
+            i += 5 + es_len
+        if not streams:
+            return False
+        layout.pmt_section = bytes(data[start:end + 4])
+        layout.version = (data[start + 5] >> 1) & 0x1F
+        layout.pcr_pid = ((data[start + 8] & 0x1F) << 8) | data[start + 9]
+        layout.program_info = bytes(data[start + 12:start + 12 + info_len])
+        layout.streams = streams
+        return True
+
+    # -- deciding ----------------------------------------------------------
+
+    def _decide(self, run: _Layout) -> None:
+        original = self._original
+        assert original is not None
+        if run.signature() == original.signature() and not self._rewritten:
+            self._map = {}
+            self._identity = True
+            return
+        self._identity = False
+        self._map = self._match(run, original)
+        self._run_pmt_pid = run.pmt_pid
+        moved = [f"{pid:#x}->{self._map[pid]:#x}" for _, pid, _ in run.streams
+                 if pid in self._map and self._map[pid] != pid]
+        dropped = [f"{pid:#x}" for _, pid, _ in run.streams if pid not in self._map]
+        parts = ["new source muxes a different layout; keeping clients on the original PIDs"]
+        if moved:
+            parts.append("moved " + ", ".join(moved))
+        if dropped:
+            parts.append("dropped " + ", ".join(dropped))
+        self.notice = "; ".join(parts)
+
+    @staticmethod
+    def _match(run: _Layout, original: _Layout) -> dict[int, int]:
+        """Which original PID each of the run's streams takes over."""
+        targets = [(stype, pid, _stream_kind(stype, info)) for stype, pid, info in original.streams]
+        sources = [(stype, pid, _stream_kind(stype, info)) for stype, pid, info in run.streams]
+        used: set[int] = set()
+        mapping: dict[int, int] = {}
+        # Same stream type first, then anything of the same kind.
+        for same_type in (True, False):
+            for stype, pid, kind in sources:
+                if pid in mapping:
+                    continue
+                for ttype, tpid, tkind in targets:
+                    if tpid in used or tkind != kind or (same_type and ttype != stype):
+                        continue
+                    mapping[pid] = tpid
+                    used.add(tpid)
+                    break
+        # A clock carried on a PID of its own has to follow too, or the
+        # rewritten program has no clock at all.
+        if (run.pcr_pid not in mapping and run.pcr_pid != NULL_PID
+                and original.pcr_pid not in used and original.pcr_pid != original.pmt_pid):
+            mapping[run.pcr_pid] = original.pcr_pid
+        return mapping
+
+    # -- rewriting ---------------------------------------------------------
+
+    def _rewrite(self, chunk: bytes) -> bytes:
+        original = self._original
+        assert original is not None and self._map is not None
+        out = bytearray()
+        mapping = self._map
+        for offset in range(0, len(chunk) - TS_PACKET + 1, TS_PACKET):
+            if chunk[offset] != TS_SYNC:
+                continue
+            pid = ts_pid(chunk, offset)
+            unit_start = chunk[offset + 1] & 0x40
+            if pid == 0:
+                if unit_start:
+                    out += self._table_packet(0, original.pat)
+                continue
+            if pid == self._run_pmt_pid:
+                if unit_start and self._run is not None:
+                    fresh = _Layout()
+                    if (self._read_pmt(chunk, offset, fresh)
+                            and fresh.pmt_section != self._run.pmt_section):
+                        # The run changed its own program mid-stream; follow it.
+                        fresh.program, fresh.pmt_pid, fresh.pat = (
+                            self._run.program, self._run.pmt_pid, self._run.pat)
+                        self._run = fresh
+                        self._decide(fresh)
+                        mapping = self._map
+                    out += self._table_packet(original.pmt_pid, self._pmt_for(self._run))
+                continue
+            if pid < RESERVED_PIDS or pid == NULL_PID:
+                out += chunk[offset:offset + TS_PACKET]
+                continue
+            target = mapping.get(pid)
+            if target is None:
+                continue               # no counterpart, or not part of the program
+            packet = bytearray(chunk[offset:offset + TS_PACKET])
+            packet[1] = (packet[1] & 0xE0) | (target >> 8)
+            packet[2] = target & 0xFF
+            out += packet
+        return bytes(out)
+
+    def _pmt_for(self, run: _Layout) -> bytes:
+        """The run's PMT, restated on the original PIDs."""
+        original = self._original
+        assert original is not None and self._map is not None
+        streams = b""
+        for stype, pid, info in run.streams:
+            target = self._map.get(pid)
+            if target is None:
+                continue
+            streams += bytes([stype, 0xE0 | (target >> 8), target & 0xFF,
+                              0xF0 | (len(info) >> 8), len(info) & 0xFF]) + info
+        pcr = self._map.get(run.pcr_pid, original.pcr_pid)
+        info = run.program_info
+        body = (bytes([0xE0 | (pcr >> 8), pcr & 0xFF, 0xF0 | (len(info) >> 8), len(info) & 0xFF])
+                + info + streams)
+        if body != self._out_pmt:
+            # Anything the client has not already seen gets a version of its
+            # own, so the player knows to read it again.
+            self._out_pmt = body
+            if not self._rewritten:
+                self._out_version = original.version
+            self._out_version = (self._out_version + 1) & 0x1F
+            self._rewritten = True
+        length = 5 + len(body) + 4
+        section = (bytes([0x02, 0xB0 | (length >> 8), length & 0xFF,
+                          original.program >> 8, original.program & 0xFF,
+                          0xC1 | (self._out_version << 1), 0, 0]) + body)
+        return section + _crc32_mpeg(section).to_bytes(4, "big")
+
+    def _table_packet(self, pid: int, section: bytes) -> bytes:
+        """One packet carrying a whole table, with a counter of our own.
+
+        The run's own counters on these PIDs no longer mean anything once its
+        tables are being replaced, so they are numbered here instead; the
+        restamper then carries the sequence on from what clients last saw.
+        """
+        cc = self._cc.get(pid, -1)
+        cc = (cc + 1) & 0x0F
+        self._cc[pid] = cc
+        packet = bytes([TS_SYNC, 0x40 | (pid >> 8), pid & 0xFF, 0x10 | cc, 0]) + section
+        if len(packet) > TS_PACKET:
+            raise ValueError("table does not fit in one packet")
+        return packet + b"\xff" * (TS_PACKET - len(packet))
+
+
+class TSSpliceGate:
+    """Holds a new run back from existing viewers until it reaches a keyframe.
+
+    New joiners already start on a keyframe. Viewers who stay connected through
+    a failover do not: they are handed the new run from its first byte, which is
+    usually mid-GOP - predicted frames that reference pictures from a different
+    encoder's stream. Players show that as smearing at best and a frozen picture
+    at worst. So after a restart, nothing of the new run is passed on until its
+    first random access point, starting from the PAT in front of it.
+
+    Only armed when the stream has been marking its keyframes; and only for a
+    while, so a source that does not mark them cannot freeze viewers for good.
+    """
+
+    def __init__(self) -> None:
+        self._holding = False
+        self._deadline: Optional[float] = None
+        self._scanner = TSStartPoints()
+        self.dropped = 0
+        self.notice: Optional[str] = None
+
+    @property
+    def holding(self) -> bool:
+        return self._holding
+
+    def restart(self, armed: bool) -> None:
+        self._holding = armed
+        self._deadline = None
+        self._scanner = TSStartPoints()
+        self.dropped = 0
+
+    def process(self, chunk: bytes, now: Optional[float] = None) -> bytes:
+        if not self._holding:
+            return chunk
+        now = time.monotonic() if now is None else now
+        if self._deadline is None:
+            self._deadline = now + SPLICE_GATE_SECONDS
+        pats, raps = self._scanner.scan(chunk)
+        if raps:
+            self._holding = False
+            start = _clean_start(pats, raps)
+            self.dropped += start
+            if self.dropped:
+                self.notice = f"new source joined at its first keyframe ({self.dropped} bytes held back)"
+            return chunk[start:]
+        if now >= self._deadline:
+            self._holding = False
+            self.notice = (f"no keyframe from the new source within {SPLICE_GATE_SECONDS:.0f}s;"
+                           " sending it as it is")
+            return chunk
+        self.dropped += len(chunk)
+        return b""
+
+
+def _clean_start(pats: list[int], raps: list[int]) -> Optional[int]:
+    """Offset in a chunk a consumer may be started at, if there is one.
+
+    The keyframe itself is the point that matters, but a demuxer starting
+    there has no program tables yet, so this rewinds to the last PAT in
+    front of it when the chunk carries one. That keeps the handover a
+    contiguous run of bytes, which the continuity counters depend on.
+    """
+    if not raps:
+        return None
+    rap = raps[0]
+    earlier = [offset for offset in pats if offset <= rap]
+    return earlier[-1] if earlier else rap
+
 
 class TSAligner:
     """Turns a raw byte stream into whole, sync-aligned MPEG-TS packets.
@@ -902,6 +1335,10 @@ class Broadcaster:
         # Holds one timeline across restarts, so a reconnect does not rewind
         # every watching client's clock.
         self._restamper = TSRestamper()
+        # Keeps a backup source's streams on the PIDs viewers already know,
+        # and holds each new run back from them until its first keyframe.
+        self._remap = TSPidRemap()
+        self._splice_gate = TSSpliceGate()
         # Rebuilds audio timestamps for sources whose provider gets them wrong.
         # Off unless a source asks for it.
         self._audio_clock: Optional[TSAudioClock] = None
@@ -961,11 +1398,7 @@ class Broadcaster:
         while not self._stopping:
             self.status = "starting"
             self.flowing_since = None
-            # Whatever this attempt produces, its timestamps start over. Rebase
-            # them onto the timeline clients are already watching.
-            self._restamper.restart()
-            if self._audio_clock is not None:
-                self._audio_clock.restart()
+            self._new_run()
             attempt_started = time.monotonic()
             fatal = False
             failure: Optional[StreamFailure] = None
@@ -1049,6 +1482,18 @@ class Broadcaster:
         if self.status not in ("stopping", "stopped", "error"):
             self.status = "error" if self.last_error else "stopped"
         self._on_finished()
+
+    def _new_run(self) -> None:
+        """Get the output stages ready for an attempt whose stream starts over."""
+        # Whatever this attempt produces, its timestamps start over. Rebase
+        # them onto the timeline clients are already watching.
+        self._restamper.restart()
+        # It may also come from a different source, muxed differently.
+        self._remap.restart()
+        # Only worth waiting for a keyframe on a stream known to mark them.
+        self._splice_gate.restart(armed=self._start_points.marks_raps)
+        if self._audio_clock is not None:
+            self._audio_clock.restart()
 
     def _retry_immediately(self) -> bool:
         return False
@@ -1137,6 +1582,18 @@ class Broadcaster:
             chunk = self._audio_clock.process(chunk, self._published)
         self._published += len(chunk)
         if self._ts_output:
+            # A different source's layout restated on the PIDs clients learned
+            # first; then nothing of a new run until a keyframe. Both may hold
+            # the whole chunk back.
+            chunk = self._remap.process(chunk)
+            chunk = self._splice_gate.process(chunk)
+            for stage in (self._remap, self._splice_gate):
+                if stage.notice:
+                    self._log(f"--- {stage.notice} ---")
+                    log.info("session %s: %s", self.key, stage.notice)
+                    stage.notice = None
+            if not chunk:
+                return
             # Do this first: the prebuffer, the analyser and every consumer must
             # all see the same timeline the client is going to be given.
             chunk = self._restamper.process(chunk)
@@ -1172,20 +1629,7 @@ class Broadcaster:
             # silent; start the stall clock again from here.
             self._last_data_at = time.monotonic()
 
-    @staticmethod
-    def _clean_start(pats: list[int], raps: list[int]) -> Optional[int]:
-        """Offset in a chunk a consumer may be started at, if there is one.
-
-        The keyframe itself is the point that matters, but a demuxer starting
-        there has no program tables yet, so this rewinds to the last PAT in
-        front of it when the chunk carries one. That keeps the handover a
-        contiguous run of bytes, which the continuity counters depend on.
-        """
-        if not raps:
-            return None
-        rap = raps[0]
-        earlier = [offset for offset in pats if offset <= rap]
-        return earlier[-1] if earlier else rap
+    _clean_start = staticmethod(_clean_start)
 
     async def _deliver(self, chunk: bytes, start: Optional[int]) -> None:
         subscribers = list(self._subscribers)
@@ -1413,23 +1857,67 @@ class Broadcaster:
         self, proc: asyncio.subprocess.Process, tag: str, tail: deque[str]
     ) -> None:
         async def drain() -> None:
+            # Whatever happens to the parsing, stderr must keep being read to
+            # the end: a pipe nobody reads fills up and blocks the process
+            # writing to it, which for a source means the video stops too.
             assert proc.stderr is not None
-            try:
-                while True:
-                    line = await proc.stderr.readline()
-                    if not line:
-                        break
-                    text = line.decode("utf-8", "replace").rstrip()
-                    if text:
-                        tail.append(text)
-                        self._log(f"[{tag}] {text}")
-                        self._note(text)
-            except asyncio.CancelledError:
-                raise
-            except Exception:  # noqa: BLE001
-                log.debug("stderr reader for %s ended", self.key, exc_info=True)
+            pending = b""
+            parsing = True
+            while True:
+                try:
+                    chunk = await proc.stderr.read(STDERR_CHUNK)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:  # noqa: BLE001 - the pipe itself is gone
+                    log.warning("stderr of %s could not be read", self.key, exc_info=True)
+                    return
+                if not chunk:
+                    break
+                if not parsing:
+                    continue
+                try:
+                    pending = self._stderr_lines(pending + chunk, tag, tail, final=False)
+                except Exception:  # noqa: BLE001 - keep draining regardless
+                    parsing = False
+                    pending = b""
+                    log.warning(
+                        "could not parse stderr of %s; still draining it", self.key,
+                        exc_info=True,
+                    )
+            if parsing and pending:
+                with contextlib.suppress(Exception):
+                    self._stderr_lines(pending, tag, tail, final=True)
 
         self._helper_tasks.append(asyncio.create_task(drain()))
+
+    def _stderr_lines(self, data: bytes, tag: str, tail: deque[str], final: bool) -> bytes:
+        """Handle every complete line in ``data`` and return what is left over."""
+        pos = 0
+        for match in _STDERR_SPLIT.finditer(data):
+            if match.group() == b"\r" and match.end() == len(data) and not final:
+                # Possibly the first half of a CRLF split across reads; decide
+                # once the next byte is here.
+                break
+            self._stderr_line(data[pos:match.start()], tag, tail, match.group() == b"\r")
+            pos = match.end()
+        rest = data[pos:]
+        if rest and (final or len(rest) > STDERR_LINE_LIMIT):
+            self._stderr_line(rest[:STDERR_LINE_LIMIT], tag, tail, False)
+            return b""
+        return rest
+
+    def _stderr_line(self, raw: bytes, tag: str, tail: deque[str], progress: bool) -> None:
+        text = raw.decode("utf-8", "replace").rstrip()
+        if not text:
+            return
+        if progress:
+            # A progress update, several a second. Read for the speed figure,
+            # but kept out of the log, where it would bury everything else.
+            self._note(text)
+            return
+        tail.append(text)
+        self._log(f"[{tag}] {text}")
+        self._note(text)
 
     def _note(self, text: str) -> None:
         """Count what the source tool reports, and note how fast it is running.

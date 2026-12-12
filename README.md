@@ -359,7 +359,10 @@ keeps its last good cache and reports the error in the GUI — one broken feed
 never takes the guide down.
 
 The cache lives next to the config, in `epg/` — a fortnight of listings stays on
-disk rather than in memory, and guide requests stream straight off it.
+disk rather than in memory. The merged guide is built from it once, in `epg/guide/`,
+whenever a source refreshes or a mapping, channel or trimming setting changes, and
+`/xmltv.xml` is served from that file. Parsing runs in a separate worker process,
+so even a guide of hundreds of megabytes cannot hold up the streams.
 
 ### Mapping
 

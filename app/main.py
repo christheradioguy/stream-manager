@@ -66,6 +66,21 @@ auditor = Auditor(manager.registry)
 recorder = Recorder(manager)
 
 EPG_TICK_SECONDS = 300
+GUIDE_CHUNK = 256 * 1024
+
+
+def _schedule_guide_build() -> None:
+    """Rebuild the served guide now, so a client is not the one kept waiting.
+
+    A no-op if nothing the guide depends on has changed.
+    """
+    epg.schedule_guide_build(store.sorted_channels(), store.settings, store.epg_sources)
+
+
+async def _refresh_epg(source: EpgSource) -> SourceStatus:
+    status = await epg.refresh(source, store.settings)
+    _schedule_guide_build()
+    return status
 
 
 async def _epg_scheduler() -> None:
@@ -75,7 +90,7 @@ async def _epg_scheduler() -> None:
             await asyncio.sleep(EPG_TICK_SECONDS)
             for source in store.epg_sources:
                 if source.enabled and epg.due(source):
-                    await epg.refresh(source, store.settings)
+                    await _refresh_epg(source)
         except asyncio.CancelledError:
             raise
         except Exception:  # noqa: BLE001 - the loop must outlive one bad source
@@ -98,15 +113,16 @@ async def lifespan(app: FastAPI):
         )
 
     sources = store.epg_sources
-    epg.load_cached(sources)
+    await epg.load_cached(sources)
     epg.prune({s.id for s in sources})
+    _schedule_guide_build()
     # Fetch anything stale in the background so startup is not blocked on a
     # slow guide script.
     stale = [s for s in sources if s.enabled and epg.due(s)]
     if stale:
         log.info("refreshing %d stale EPG source(s) in the background", len(stale))
         for source in stale:
-            asyncio.create_task(epg.refresh(source, store.settings))
+            asyncio.create_task(_refresh_epg(source))
     scheduler = asyncio.create_task(_epg_scheduler(), name="epg-scheduler")
 
     yield
@@ -119,6 +135,7 @@ async def lifespan(app: FastAPI):
     # Recordings first, so their files are flushed before the sessions go.
     await recorder.shutdown()
     await manager.shutdown()
+    epg.shutdown()
 
 
 app = FastAPI(title="Streams Manager", version="1.0.0", lifespan=lifespan)
@@ -557,7 +574,7 @@ async def create_epg_source(source: EpgSource) -> dict:
         await store.add_epg_source(source)
     except KeyError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
-    asyncio.create_task(epg.refresh(source, store.settings))
+    asyncio.create_task(_refresh_epg(source))
     return source.model_dump()
 
 
@@ -588,7 +605,7 @@ async def refresh_epg_source(source_id: str) -> dict:
     source = store.epg_source(source_id)
     if source is None:
         raise HTTPException(status_code=404, detail=f"no EPG source {source_id!r}")
-    status = await epg.refresh(source, store.settings)
+    status = await _refresh_epg(source)
     return status.as_dict()
 
 
@@ -598,6 +615,7 @@ async def refresh_all_epg() -> list[dict]:
     for source in store.epg_sources:
         if source.enabled:
             results.append((await epg.refresh(source, store.settings)).as_dict())
+    _schedule_guide_build()
     return results
 
 
@@ -651,8 +669,22 @@ async def xmltv(request: Request) -> Response:
     if request.method == "HEAD":
         return Response(status_code=200, media_type="application/xml", headers=headers)
 
-    body = epg.generate(store.sorted_channels(), store.settings, store.epg_sources)
-    return StreamingResponse(body, media_type="application/xml", headers=headers)
+    path = await epg.guide(store.sorted_channels(), store.settings, store.epg_sources)
+    if path is None:
+        raise HTTPException(status_code=503, detail="the guide could not be built")
+    # Open it here, before any rebuild can swap the file: the handle keeps
+    # reading the version it opened even if a new one replaces it meanwhile.
+    handle = await asyncio.to_thread(open, path, "rb")
+    headers["Content-Length"] = str(os.fstat(handle.fileno()).st_size)
+
+    async def body():
+        try:
+            while chunk := await asyncio.to_thread(handle.read, GUIDE_CHUNK):
+                yield chunk
+        finally:
+            handle.close()
+
+    return StreamingResponse(body(), media_type="application/xml", headers=headers)
 
 
 # ---------------------------------------------------------------------------
